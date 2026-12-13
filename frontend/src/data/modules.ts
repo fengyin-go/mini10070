@@ -248,8 +248,26 @@ export const MODULE_BY_KEY: Map<string, ModuleMeta> = new Map(
   MODULES.map((item) => [item.key, item]),
 )
 
+// 需要业务参数的动作：点击后先让使用者填写，再连同参数一起提交。
+export const ACTION_PARAMS: Record<string, Record<string, string>> = {
+  risk: { 改判标注: '风险等级' },
+  review: { 提交复核: '复核结论', 登记改判: '复核结论', 退回复核: '退回理由' },
+  template: { 替代模板: '替代模板编号' },
+  rule: { 替代规则: '替代规则编号' },
+  signremind: { 登记响应: '响应结论' },
+  dispute: { 登记和解: '处理结论', 转入诉讼: '处理结论' },
+  version: { 标记差异: '比对结论' },
+  labelsample: { 提交标注: '标注结论' },
+  party: { 拉黑签约方: '拉黑原因' },
+  obligation: { 标记违约: '违约说明' },
+  auditlog: { 标记问题: '整改要求', 归档日志: '整改结论' },
+  changerec: { 驳回变更: '审批结论' },
+  archive: { 登记调阅: '调阅人' },
+  opinion: { 采纳意见: '变更条款' },
+}
+
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)
   if (!meta) throw new Error(`没有登记名为 ${key} 的业务模块`)
-  return meta
+  return { ...meta, actionParams: ACTION_PARAMS[key] ?? {} }
 }

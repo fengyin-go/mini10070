@@ -9,15 +9,38 @@ import {
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
 
+const RECEIPT_FIELDS = [
+  '建议类型',
+  '置信度',
+  '复核结论',
+  '改判理由',
+  '响应结论',
+  '比对结论',
+  '整改要求',
+  '退回理由',
+]
+
+function receiptText(row: EntryRow): string {
+  return RECEIPT_FIELDS.map((field) => {
+    const value = row[field]
+    return value === undefined || value === '' ? '' : `${field}：${value}`
+  })
+    .filter(Boolean)
+    .join('；')
+}
+
 export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
   const meta = moduleMeta(moduleKey)
   const [rows, setRows] = useState<EntryRow[]>([])
   const [total, setTotal] = useState(0)
   const [errorMessage, setErrorMessage] = useState('')
+  const [notice, setNotice] = useState('')
   const [filters, setFilters] = useState<Record<string, string>>({})
   const [showCreate, setShowCreate] = useState(false)
   const [creating, setCreating] = useState(false)
   const [createValues, setCreateValues] = useState<Record<string, string>>({})
+  const [pendingAction, setPendingAction] = useState<{ row: EntryRow; action: string } | null>(null)
+  const [actionValue, setActionValue] = useState('')
   const filterFields = useMemo(() => meta.fields.slice(0, 3), [meta])
   const stats = useMemo(() => [
     { label: meta.metrics[0], value: total },
@@ -60,6 +83,7 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
       const result = await createEntry(meta.key, createValues)
       if (!result.ok) throw new Error(result.message)
       setShowCreate(false)
+      setNotice(result.message)
       await reload()
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : '登记失败')
@@ -68,15 +92,36 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
     }
   }
 
-  async function runAction(action: string, row: EntryRow) {
+  async function executeAction(row: EntryRow, action: string, values: Record<string, string>) {
     setErrorMessage('')
+    setNotice('')
     try {
-      const result = await applyAction(meta.key, Number(row.id), action)
+      const result = await applyAction(meta.key, Number(row.id), action, values)
       if (!result.ok) throw new Error(result.message)
+      setNotice(result.message)
       await reload()
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : '操作失败')
     }
+  }
+
+  function startAction(action: string, row: EntryRow) {
+    const param = meta.actionParams?.[action]
+    if (!param) {
+      void executeAction(row, action, {})
+      return
+    }
+    setActionValue('')
+    setPendingAction({ row, action })
+  }
+
+  async function submitAction(event: React.FormEvent) {
+    event.preventDefault()
+    if (!pendingAction) return
+    const param = meta.actionParams?.[pendingAction.action] ?? ''
+    const target = pendingAction
+    setPendingAction(null)
+    await executeAction(target.row, target.action, { [param]: actionValue })
   }
 
   async function exportRows() {
@@ -141,6 +186,7 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
           <tr>
             {meta.fields.map((column) => <th key={column}>{column}</th>)}
             <th>当前状态</th>
+            <th>审阅回执</th>
             <th>可执行动作</th>
           </tr>
         </thead>
@@ -149,6 +195,7 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
             <tr key={String(row.id)} data-testid={`row-${row.id}`} data-status={String(row.status)}>
               {meta.fields.map((column) => <td key={column}>{row[column] ?? '—'}</td>)}
               <td>{row.status}</td>
+              <td className="receipt-cell">{receiptText(row) || '—'}</td>
               <td className="row-actions">
                 {meta.actions.map((action) => (
                   <button
@@ -156,7 +203,7 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
                     className="link"
                     type="button"
                     data-testid={`action-${row.id}-${action}`}
-                    onClick={() => void runAction(action, row)}
+                    onClick={() => startAction(action, row)}
                   >
                     {action}
                   </button>
@@ -166,7 +213,7 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
           ))}
           {!rows.length && (
             <tr>
-              <td className="empty-state" colSpan={meta.fields.length + 2}>
+              <td className="empty-state" colSpan={meta.fields.length + 3}>
                 暂无{meta.name}数据，可先登记{meta.entity}
               </td>
             </tr>
@@ -199,8 +246,30 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
         </div>
       )}
 
+      {pendingAction && (
+        <div className="modal-backdrop" data-testid="action-modal">
+          <form className="modal" onSubmit={(event) => void submitAction(event)}>
+            <h3>{pendingAction.action}</h3>
+            <label className="create-field">
+              <span>{meta.actionParams?.[pendingAction.action]}</span>
+              <input
+                data-testid="action-param"
+                value={actionValue}
+                onChange={(event) => setActionValue(event.target.value)}
+                required
+              />
+            </label>
+            <div className="page-actions">
+              <button className="btn" type="button" onClick={() => setPendingAction(null)}>取消</button>
+              <button className="btn primary" data-testid="submit-action" type="submit">确认执行</button>
+            </div>
+          </form>
+        </div>
+      )}
+
       <footer className="page-foot">
         <span>共 {total} 条{meta.name}记录</span>
+        {notice && <span className="notice-text">{notice}</span>}
         {errorMessage && <span className="error-text">{errorMessage}</span>}
       </footer>
     </section>

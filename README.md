@@ -10,15 +10,19 @@
 ```text
 .
 ├── frontend/                 React + Vite + TypeScript 前端
-│   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
-│   ├── src/data/modules.ts              18个业务模块配置
+│   ├── src/views/WorkbenchView.tsx  全部模块共享工作台
+│   ├── src/views/TriageView.tsx     条款分拣入口
+│   ├── src/data/modules.ts          20个业务模块配置与动作参数
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
 │   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
 │   ├── app/services/<key>.py    每个模块独立领域逻辑
-│   ├── app/services/base.py     共享服务骨架
-│   └── app/store.py          内存数据仓库与示例数据
+│   ├── app/services/base.py     共享服务骨架（状态机、回执、幂等）
+│   ├── app/clause_classifier.py 本机条款分类与相近样本检索
+│   ├── app/triage_feature.py    条款分拣接口与复核回流
+│   ├── app/store.py          多模块写事务与台账
+│   └── tests/                关键业务链路断言
 ├── .gitignore
 └── docker-compose.yml
 ```
@@ -73,10 +77,28 @@ npm run dev
 
 ## 约定
 
-- 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。
+- 全部模块共享`frontend/src/views/WorkbenchView.tsx`和一套资源路由。
 - 各模块的校验和状态流转位于对应的服务文件中。
-- 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
+- 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message, entry }`。
+- 动作可以带业务参数（改判后的等级、复核结论、替代对象等），由 `POST /api/{module}/{id}/actions` 的 `values` 传入。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+- 一次动作涉及的多个模块写在同一个写事务里，任一前置条件不满足时全部回滚。
+- 每次生效的动作都会写一条审阅日志回执，同一业务对象上的同一动作重复送达不会重复生效。
+
+## 主要数据流
+
+1. 合同提交审阅：核对签约方核验状态，受限方必须先有已出具的法务意见。
+2. 条款提交标注：跑本机分类，写风险标注、相似条款，低置信度时生成复核单。
+3. 复核提交：结论写回条款，并作为标注样本进入下一次抽取的检索语料。
+4. 风险改判：改判结论同样回流为标注样本。
+5. 相似引用：只能引用已复核且属于其他合同的条款，引用结果补进风险说明。
+6. 意见采纳：生成待审批的变更记录。
+7. 变更生效：生成版本号递增的待比对版本。
+8. 版本确认：变更条款上的风险标注必须全部处理完。
+9. 义务违约：生成争议条款；争议和解后来源义务恢复履行。
+10. 期限临期：生成待发送的签署提醒；提醒响应回写到合同。
+11. 签约方拉黑：名下在办合同打回草稿并留下回执。
+12. 合同归档：要求合同已签署、履行期限全部到期、争议处理完毕。
 
 ## 工作台使用
 

@@ -251,3 +251,28 @@ h2 {
     max-height: 90dvh;
   }
 }
+
+.notice-text {
+  color: #1f7a4d;
+  font-size: 13px;
+}
+
+.receipt-cell {
+  max-width: 22em;
+  font-size: 12px;
+  color: #4a5568;
+}
+
+.triage-result {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid #d7dde5;
+  border-radius: 6px;
+  background: #f7fafc;
+}
+
+.triage-result ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
