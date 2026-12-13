@@ -1,6 +1,7 @@
 """关键业务链路断言：跨模块写入、状态机、幂等、冲突与回滚。
 
 每个用例都从示例台账重新起步，断言的是业务台账里的实际记录内容，而不是状态码。
+直接改台账的用例必须把修改放进写事务，否则改动不会落盘。
 """
 
 from __future__ import annotations
@@ -32,46 +33,81 @@ class FlowTestCase(unittest.TestCase):
     def service(self, module):
         return service_for(module)
 
+    def patch(self, module, field, value, **changes):
+        """在写事务里直接改一条台账记录，返回改后的记录。"""
+        with self.store.transact():
+            entry = self.store.find_by(module, field, value)
+            entry.update(changes)
+            return dict(entry)
+
 
 class ContractFlowTest(FlowTestCase):
     def test_restricted_party_needs_opinion_before_review(self):
         contract = self.service("contract")
-        entry, message = contract.run_action(2, "提交审阅")
+        entry, message = contract.run_action(4, "提交审阅")
         self.assertIsNone(entry)
         self.assertIn("法务意见", message)
 
         opinion = self.service("opinion")
-        self.assertIsNone(opinion.run_action(1, "出具意见")[0])
-        self.assertIn("没有待确认的风险标注", opinion.run_action(1, "出具意见")[1])
+        created, problem = opinion.create_entry(
+            {
+                "意见编号": "OPIN-2026-0002",
+                "合同编号": "CONT-2026-0004",
+                "意见类型": "签约方风险",
+                "意见内容": "签约方存在逾期交付记录，建议增加履约保证金与解除权",
+                "出具人": "顾言",
+            }
+        )
+        self.assertIsNotNone(created, problem)
+        issued, message = opinion.run_action(created["id"], "出具意见")
+        self.assertEqual(issued["status"], "已出具", message)
+        self.assertTrue(issued["出具时间"])
 
-        risk = self.service("risk")
-        risk.run_action(2, "确认标注")
-        issued, _ = opinion.run_action(1, "出具意见")
-        self.assertEqual(issued["status"], "已出具")
-        self.assertEqual(issued["出具时间"], issued["出具时间"])
-
-        submitted, message = contract.run_action(2, "提交审阅")
+        submitted, message = contract.run_action(4, "提交审阅")
         self.assertEqual(submitted["status"], "审阅中", message)
+
+    def test_opinion_requires_open_risk_or_extra_review(self):
+        opinion = self.service("opinion")
+        created, problem = opinion.create_entry(
+            {
+                "意见编号": "OPIN-2026-0003",
+                "合同编号": "CONT-2026-0001",
+                "意见类型": "常规审阅",
+                "意见内容": "合同条款齐备，建议按标准流程推进签署",
+                "出具人": "顾言",
+            }
+        )
+        self.assertIsNotNone(created, problem)
+        entry, message = opinion.run_action(created["id"], "出具意见")
+        self.assertIsNone(entry)
+        self.assertIn("没有待确认的风险标注", message)
 
     def test_repeated_submit_is_idempotent(self):
         contract = self.service("contract")
-        self.service("risk").run_action(2, "确认标注")
-        self.service("opinion").run_action(1, "出具意见")
-        contract.run_action(2, "提交审阅")
+        first, message = contract.run_action(1, "提交审阅")
+        self.assertEqual(first["status"], "审阅中", message)
         before = len(self.store.rows("auditlog"))
-        again, message = contract.run_action(2, "提交审阅")
+        again, message = contract.run_action(1, "提交审阅")
         self.assertEqual(again["status"], "审阅中")
         self.assertIn("重复请求", message)
         self.assertEqual(len(self.store.rows("auditlog")), before)
 
     def test_signing_requires_every_clause_reviewed(self):
         contract = self.service("contract")
-        self.service("risk").run_action(2, "确认标注")
-        self.service("opinion").run_action(1, "出具意见")
-        contract.run_action(2, "提交审阅")
         entry, message = contract.run_action(2, "确认签署")
         self.assertIsNone(entry)
         self.assertIn("未完成复核", message)
+
+    def test_signing_blocked_by_unconfirmed_high_risk(self):
+        clause = self.service("clause")
+        clause.run_action(2, "提交标注")
+        review = self.service("review")
+        review.run_action(1, "提交复核", {"复核结论": "保密义务"})
+        clause.run_action(2, "完成复核")
+        contract = self.service("contract")
+        entry, message = contract.run_action(2, "确认签署")
+        self.assertIsNone(entry)
+        self.assertIn("高风险标注未确认", message)
 
     def test_blacklisting_party_pushes_contract_back_to_draft(self):
         party = self.service("party")
@@ -83,7 +119,11 @@ class ContractFlowTest(FlowTestCase):
         receipts = [
             row for row in self.store.rows("auditlog") if row["审阅动作"] == "签约方拉黑回退"
         ]
-        self.assertEqual(len(receipts), 1)
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual(
+            sorted(row["合同编号"] for row in receipts),
+            ["CONT-2026-0002", "CONT-2026-0004"],
+        )
 
 
 class ClauseFlowTest(FlowTestCase):
@@ -231,6 +271,22 @@ class RiskAndSimilarTest(FlowTestCase):
         mark = self.store.find_by("risk", "标注编号", "RISK-2026-0002")
         self.assertIn("CLAU-2026-0003", mark["风险说明"])
 
+    def test_citation_blocked_while_peer_not_reviewed(self):
+        similar = self.service("similar")
+        entry, problem = similar.create_entry(
+            {
+                "相似编号": "SIMI-2026-0003",
+                "条款编号": "CLAU-2026-0001",
+                "对比条款": "CLAU-2026-0002",
+                "相似度": 0.4,
+                "差异摘要": "类型不同",
+            }
+        )
+        self.assertIsNotNone(entry, problem)
+        blocked, message = similar.run_action(entry["id"], "引用条款")
+        self.assertIsNone(blocked)
+        self.assertIn("还没有完成复核", message)
+
 
 class VersionAndChangeTest(FlowTestCase):
     def test_version_number_must_increase(self):
@@ -254,24 +310,38 @@ class VersionAndChangeTest(FlowTestCase):
         self.assertEqual(entry["status"], "已生效", message)
         created = self.store.find_by("version", "版本编号", "VERS-2026-0002")
         self.assertIsNotNone(created)
-        self.assertEqual(created["版本号"], 2)
+        self.assertEqual(created["合同编号"], "CONT-2026-0002")
+        self.assertEqual(created["版本号"], 1)
+        self.assertEqual(created["变更条款"], "CLAU-2026-0002")
         self.assertEqual(created["status"], "待比对")
 
     def test_version_confirmation_waits_for_open_risk(self):
         version = self.service("version")
-        version.run_action(1, "执行比对")
-        entry, message = version.run_action(1, "确认版本")
-        self.assertIsNone(entry)
+        entry, problem = version.create_entry(
+            {
+                "版本编号": "VERS-2026-0003",
+                "合同编号": "CONT-2026-0002",
+                "版本号": 1,
+                "变更条款": "CLAU-2026-0002",
+                "提交人": "沈悦",
+            }
+        )
+        self.assertIsNotNone(entry, problem)
+        version.run_action(entry["id"], "执行比对")
+        blocked, message = version.run_action(entry["id"], "确认版本")
+        self.assertIsNone(blocked)
         self.assertIn("风险标注未确认", message)
         self.service("risk").run_action(2, "确认标注")
-        entry, message = version.run_action(1, "确认版本")
-        self.assertEqual(entry["status"], "已确认", message)
+        confirmed, message = version.run_action(entry["id"], "确认版本")
+        self.assertEqual(confirmed["status"], "已确认", message)
 
 
 class ObligationAndDisputeTest(FlowTestCase):
     def test_breach_creates_dispute_and_settlement_restores_obligation(self):
         obligation = self.service("obligation")
-        entry, message = obligation.run_action(1, "标记违约", {"违约说明": "季度报告连续两次未提交", "争议金额": 36000})
+        entry, message = obligation.run_action(
+            1, "标记违约", {"违约说明": "季度报告连续两次未提交", "争议金额": 36000}
+        )
         self.assertEqual(entry["status"], "已违约", message)
         dispute = self.store.find_by("dispute", "争议编号", "DISP-2026-0002")
         self.assertIsNotNone(dispute)
@@ -290,8 +360,7 @@ class ObligationAndDisputeTest(FlowTestCase):
         obligation = self.service("obligation")
         obligation.run_action(1, "开始履行")
         term = self.service("term")
-        self.assertIsNone(term.run_action(1, "开始履行")[0])
-        self.store.find_by("term", "期限编号", "TERM-2026-0001")["status"] = "履行中"
+        term.run_action(1, "开始履行")
         term.run_action(1, "标记临期")
         entry, message = obligation.run_action(1, "确认履行")
         self.assertIsNone(entry)
@@ -301,16 +370,29 @@ class ObligationAndDisputeTest(FlowTestCase):
 class TermAndReminderTest(FlowTestCase):
     def test_near_term_creates_reminder(self):
         term = self.service("term")
-        self.store.find_by("term", "期限编号", "TERM-2026-0001")["status"] = "履行中"
+        term.run_action(1, "开始履行")
         entry, message = term.run_action(1, "标记临期")
         self.assertEqual(entry["status"], "临期", message)
         reminders = [
-            row
-            for row in self.store.rows("signremind")
-            if row["提醒方式"] == "临期提醒"
+            row for row in self.store.rows("signremind") if row["提醒方式"] == "临期提醒"
         ]
         self.assertEqual(len(reminders), 1)
         self.assertEqual(reminders[0]["status"], "待发送")
+
+    def test_term_dates_must_be_ordered(self):
+        term = self.service("term")
+        entry, problem = term.create_entry(
+            {
+                "期限编号": "TERM-2026-0002",
+                "合同编号": "CONT-2026-0003",
+                "履行事项": "备件更换",
+                "开始日期": "2026-12-31",
+                "到期日期": "2026-11-01",
+                "责任人": "沈悦",
+            }
+        )
+        self.assertIsNone(entry)
+        self.assertIn("晚于开始日期", problem)
 
     def test_reminder_response_is_written_back_to_contract(self):
         remind = self.service("signremind")
@@ -328,6 +410,15 @@ class ArchiveAndMetricTest(FlowTestCase):
         self.assertIsNone(entry)
         self.assertIn("履行期限", message)
 
+    def test_archive_blocked_by_open_dispute(self):
+        term = self.service("term")
+        term.run_action(1, "开始履行")
+        term.run_action(1, "标记到期")
+        archive = self.service("archive")
+        entry, message = archive.run_action(1, "执行归档")
+        self.assertIsNone(entry)
+        self.assertIn("争议", message)
+
     def test_metric_statistics_use_live_risk_rows(self):
         metric = self.service("metric")
         entry, message = metric.run_action(1, "完成统计")
@@ -339,8 +430,8 @@ class ArchiveAndMetricTest(FlowTestCase):
     def test_high_revision_rate_blocks_publication(self):
         metric = self.service("metric")
         metric.run_action(1, "完成统计")
-        entry = self.store.find_by("metric", "指标编号", "METR-2026-0001")
-        entry["改判率"] = 0.6
+        self.patch("metric", "指标编号", "METR-2026-0001", 改判率=0.6)
+        self.patch("model", "版本编号", "MODE-2026-0001", status="已发布")
         blocked, message = metric.run_action(1, "发布指标")
         self.assertIsNone(blocked)
         self.assertIn("模型版本", message)
@@ -375,17 +466,19 @@ class TemplateAndRuleTest(FlowTestCase):
             }
         )
         self.assertIsNotNone(entry, problem)
-        rule.run_action(entry["id"], "启用规则")
         blocked, message = rule.run_action(1, "替代规则", {"替代规则编号": "RULE-2026-0002"})
         self.assertIsNone(blocked)
-        self.assertIn("名称不能与被替代规则相同", message)
+        self.assertIn("已经启用", message)
+        rule.run_action(entry["id"], "启用规则")
+        replaced, message = rule.run_action(1, "替代规则", {"替代规则编号": "RULE-2026-0002"})
+        self.assertEqual(replaced["status"], "已替代", message)
+        self.assertEqual(replaced["替代规则编号"], "RULE-2026-0002")
 
 
 class TransactionTest(FlowTestCase):
     def test_failed_action_rolls_back_cross_module_writes(self):
         clause = self.service("clause")
-        entry = self.store.find_by("clause", "条款编号", "CLAU-2026-0002")
-        entry["条款原文"] = ""
+        self.patch("clause", "条款编号", "CLAU-2026-0002", 条款原文="")
         risk_before = len(self.store.rows("risk"))
         result, message = clause.run_action(2, "提交标注")
         self.assertIsNone(result)
